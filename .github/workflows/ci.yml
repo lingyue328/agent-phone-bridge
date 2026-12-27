@@ -1,0 +1,21 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --upgrade 'pip>=26.2' 'setuptools>=84.1'
+      - run: python -m pip install '.[sip]' 'ruff==0.17.8' 'build==1.6.1' 'pip-audit==2.10.1'
+      - run: ruff check . && ruff format --check .
+      - run: python -m unittest discover -s tests -v
+      - run: python -m build
+      - run: python -m pip_audit --skip-editable
