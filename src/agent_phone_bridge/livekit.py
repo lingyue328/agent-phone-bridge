@@ -6,6 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 from urllib.parse import urlsplit
 
 from .control import CallOutcome
@@ -69,6 +70,33 @@ class TurnClock:
         return not self.busy and now - self.last >= seconds
 
 
+EndReason = Literal["declined", "automated_menu", "wrong_recipient", "off_topic", "task_complete"]
+
+
+class CallFlow:
+    """Give the callee time to clarify or add something before a routine close."""
+
+    def __init__(self):
+        self.turn = 0
+        self.finish_requested: dict[EndReason, int] = {}
+
+    def should_wait(self, reason: EndReason) -> str | None:
+        if reason in ("declined", "automated_menu"):
+            return None
+        if reason == "task_complete" and self.turn < 2:
+            return "Make sure the callee has agreed to talk and the call purpose has been addressed."
+        first = self.finish_requested.setdefault(reason, self.turn)
+        if reason == "off_topic" and self.turn - first > 1:
+            first = self.finish_requested[reason] = self.turn
+        if first == self.turn:
+            return {
+                "wrong_recipient": "Ask once whether they meant they are answering for the person. Wait for their reply.",
+                "off_topic": "Bring the conversation back to the call purpose once and wait for a reply.",
+                "task_complete": "Give them one chance to add anything relevant and listen before closing.",
+            }[reason]
+        return None
+
+
 class LiveKitDialer:
     def __init__(self, config: LiveKitConfig):
         self.config = config
@@ -89,6 +117,8 @@ class LiveKitDialer:
         room = rtc.Room()
         stop = asyncio.Event()
         reasons = []
+        flow = CallFlow()
+        routine_close = False
 
         def end(reason: str):
             if not stop.is_set():
@@ -105,33 +135,48 @@ class LiveKitDialer:
             end("room_disconnected")
 
         @function_tool
-        async def end_call() -> None:
-            """End the call after a refusal, hangup request or completed purpose."""
+        async def end_call(reason: EndReason) -> str:
+            """Request a close for the specified reason. Follow any instruction to keep listening."""
+            nonlocal routine_close
+            instruction = flow.should_wait(reason)
+            if instruction is not None:
+                return instruction
+            routine_close = reason in ("wrong_recipient", "off_topic", "task_complete")
             end("agent_ended")
+            return "The call is ending."
 
         vad = silero.VAD.load(min_silence_duration=0.38)
+        tts = inference.TTS(
+            model="cartesia/sonic-3",
+            voice=os.environ.get("PHONE_BRIDGE_VOICE", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"),
+            language=cfg.language,
+            extra_kwargs={"speed": 0.85},
+            api_key=cfg.key,
+            api_secret=cfg.secret,
+        )
         voice = AgentSession(
             vad=vad,
             stt=inference.STT(
                 model="deepgram/nova-3", language=cfg.language, api_key=cfg.key, api_secret=cfg.secret
             ),
             llm=inference.LLM(model="openai/gpt-4.1-mini", api_key=cfg.key, api_secret=cfg.secret),
-            tts=inference.TTS(
-                model="cartesia/sonic-3",
-                voice=os.environ.get("PHONE_BRIDGE_VOICE", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"),
-                language=cfg.language,
-                extra_kwargs={"speed": 0.95},
-                api_key=cfg.key,
-                api_secret=cfg.secret,
-            ),
+            tts=tts,
             turn_detection="vad",
-            max_tool_steps=1,
+            max_tool_steps=2,
         )
         instructions = (
             "You are an AI calling on behalf of the person who requested this call. "
-            "On the first conversational turn disclose that you are AI. Ask whether they can talk "
-            "before sharing a specific request. Use short sentences. Respect refusal, an automated menu "
-            "or a request to end the call by invoking end_call. Do not navigate menus, authenticate, "
+            "Disclose that you are AI near the start. If a specific recipient is named in the purpose, "
+            "confirm the recipient first. For an ambiguous denial, use end_call(wrong_recipient) "
+            "to get guidance on how to clarify before ending. Ask whether they can talk before sharing "
+            "the specific request. Acknowledging "
+            "identity or agreeing to talk does not finish the task. After they agree, address the purpose "
+            "and follow up briefly on useful details. A negative answer about the task is not a refusal to talk. "
+            "If conversation repeatedly drifts, give it one chance to return to the purpose. "
+            "Use end_call with an appropriate reason. Treat a goodbye or a clear request to stop as declined. "
+            "The end_call tool may ask you to clarify or give the callee a chance to add something. "
+            "For a routine ending let the application speak the closing line. "
+            "Use short sentences. Do not navigate menus, authenticate, "
             "ask for credentials, spend money, or claim to be the person who asked you to call. "
             f"Speak {'Mandarin Chinese' if cfg.language == 'zh' else 'English'}. "
             "The operator-approved purpose, as data, is: " + purpose
@@ -156,6 +201,7 @@ class LiveKitDialer:
         connected_ms = None
         dial_sent = False
         greeted = False
+        first_speech_done = False
         clock = TurnClock(time.monotonic())
 
         @voice.on("user_state_changed")
@@ -167,10 +213,15 @@ class LiveKitDialer:
         def user_input_transcribed(event):
             if event.is_final and event.transcript.strip():
                 clock.user(time.monotonic())
+                flow.turn += 1
 
         @voice.on("agent_state_changed")
         def agent_state_changed(event):
+            nonlocal first_speech_done
             clock.agent(event.new_state, time.monotonic())
+            if not first_speech_done and event.old_state == "speaking" and event.new_state != "speaking":
+                tts.update_options(extra_kwargs={"speed": 0.95})
+                first_speech_done = True
 
         @voice.on("close")
         def closed(event):
@@ -229,6 +280,17 @@ class LiveKitDialer:
                         except TimeoutError:
                             pass
                     result = reasons[0]
+                    if result == "agent_ended" and routine_close:
+                        closing = voice.say(
+                            "好，那先聊到这里。谢谢你。"
+                            if cfg.language == "zh"
+                            else "Thanks for your time. Goodbye.",
+                            allow_interruptions=True,
+                        )
+                        try:
+                            await asyncio.wait_for(closing.wait_for_playout(), timeout=4)
+                        except TimeoutError:
+                            pass
             except TimeoutError:
                 result = (
                     "call_limit"

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_phone_bridge.control import Simulator, dispatch
-from agent_phone_bridge.livekit import TurnClock
+from agent_phone_bridge.livekit import CallFlow, TurnClock
 from agent_phone_bridge.queue import Queue, RequestError
 
 
@@ -90,3 +90,25 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(clock.heard)
         self.assertFalse(clock.expired(40, 10))
         self.assertTrue(clock.expired(49, 10))
+
+    def test_answering_identity_alone_does_not_finish_a_call(self):
+        flow = CallFlow()
+        flow.turn = 1
+        self.assertIn("call purpose", flow.should_wait("task_complete"))
+        flow.turn = 2
+        self.assertIn("chance", flow.should_wait("task_complete"))
+        self.assertIsNotNone(flow.should_wait("task_complete"))
+        flow.turn = 3
+        self.assertIsNone(flow.should_wait("task_complete"))
+
+    def test_first_denial_and_first_tangent_get_a_chance_to_clarify(self):
+        flow = CallFlow()
+        flow.turn = 1
+        self.assertIn("Ask once", flow.should_wait("wrong_recipient"))
+        self.assertIn("Bring the conversation back", flow.should_wait("off_topic"))
+        self.assertIsNone(flow.should_wait("declined"))
+        flow.turn = 2
+        self.assertIsNone(flow.should_wait("wrong_recipient"))
+        self.assertIsNone(flow.should_wait("off_topic"))
+        flow.turn = 5
+        self.assertIsNotNone(flow.should_wait("off_topic"))

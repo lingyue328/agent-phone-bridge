@@ -16,6 +16,6 @@ agent-phone approve 8a4d5626-cad4-498c-abe2-6e29331dd4a1
 
 ## 实际拨电话
 
-安装 `pip install '.[sip]'`。配置自有的 LiveKit 外呼中继和模型服务，再用 `agent-phone approve <请求编号> --backend livekit` 拨出。配置项见 [.env.example](.env.example)。只在电话接通后开始对话。默认支持中文和英文、插话、静默结束及每通 60 秒的时长上限。
+安装 `pip install '.[sip]'`。配置自有的 LiveKit 外呼中继和模型服务，再用 `agent-phone approve <请求编号> --backend livekit` 拨出。配置项见 [.env.example](.env.example)。接通后先听，首句以较慢的语速播放。身份或来意有疑问时先澄清，任务问完时给对方补充的机会，明确拒绝时及时收尾。默认支持中文和英文、插话、静默结束及每通 60 秒的时长上限。
 
 本版本的真实外呼适配器走 SIP。手机 SIM 的蓝牙免提接入需要另写适配器，可复用现有 MCP 工具和审批流程。SIP 适配器通过模拟服务端和实际 SDK 的联调，真实运营商的双向音质需要使用你自己的线路验收。

@@ -41,6 +41,10 @@ class SipAdapter(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(kwargs["room_options"].text_output)
             voice.handlers["user_state_changed"](SimpleNamespace(new_state="speaking"))
             voice.handlers["user_input_transcribed"](SimpleNamespace(is_final=True, transcript="Hello"))
+            for _ in range(2):
+                voice.handlers["agent_state_changed"](
+                    SimpleNamespace(old_state="speaking", new_state="listening")
+                )
             room.handlers["participant_disconnected"](SimpleNamespace(identity="unrelated"))
             asyncio.get_running_loop().call_soon(
                 room.handlers["participant_disconnected"], SimpleNamespace(identity="callee")
@@ -62,7 +66,7 @@ class SipAdapter(unittest.IsolatedAsyncioTestCase):
             patch("livekit.agents.Agent"),
             patch.object(inference, "STT"),
             patch.object(inference, "LLM"),
-            patch.object(inference, "TTS"),
+            patch.object(inference, "TTS") as tts,
             patch.object(silero.VAD, "load"),
         ):
             if release_failure:
@@ -72,6 +76,11 @@ class SipAdapter(unittest.IsolatedAsyncioTestCase):
             else:
                 result = await LiveKitDialer(config).call("+12025550123", "A synthetic purpose")
             self.assertFalse(transport.call_args.kwargs["failover"])
+            self.assertEqual(tts.call_args.kwargs["extra_kwargs"], {"speed": 0.85})
+            if failure is None:
+                tts.return_value.update_options.assert_called_once_with(extra_kwargs={"speed": 0.95})
+            else:
+                tts.return_value.update_options.assert_not_called()
         room.disconnect.assert_awaited_once()
         backend.room.delete_room.assert_awaited_once()
         voice.aclose.assert_awaited_once()
