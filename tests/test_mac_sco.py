@@ -29,7 +29,8 @@ class BaseAudio:
         self.legacy_receives = 0
 
     def check(self):
-        pass
+        if self.failure:
+            raise self.failure
 
     def receive(self, data):
         self.legacy_receives += 1
@@ -111,6 +112,8 @@ class WidebandTests(unittest.IsolatedAsyncioTestCase):
                     route.check()
                 self.adapter.protocol.active_codec = Codec.MSBC
                 self.adapter.protocol.pending_codec = None
+                with self.assertRaises(RouteChanged):
+                    route.check()
             route = self.route()
             await route.write(tone(24000, 6000, 480))
             self.adapter.audio_epoch += 1

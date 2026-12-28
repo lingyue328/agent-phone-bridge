@@ -208,8 +208,11 @@ def bound_route(adapter, indicators):
                 raise RouteChanged
 
         def receive(self, pcm):
-            if not self.matches() or self.closed or self.failure:
+            if not self.matches():
+                self.failure = self.failure or RouteChanged()
+            if self.closed or self.failure:
                 self.output.clear()
+                self.input.clear()
                 self.drained.set()
                 return bytes(len(pcm))
             if not self.wideband:
