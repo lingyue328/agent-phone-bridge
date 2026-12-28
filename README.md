@@ -2,46 +2,57 @@
 
 [中文快速开始](README.zh-CN.md)
 
-Give an MCP agent a way to request an outbound phone call, with local review before dialing. Start with the offline simulator. For live calls, use an Android SIM over Mac Bluetooth, or use a LiveKit SIP trunk.
+Install outbound calling as an Agent Plugins bundle or through standard stdio MCP. The bundle includes a phone Skill and exposes tools for preparing a call, reading its receipt, and cancelling pending requests. The operator reviews the number and purpose in a local terminal before dialing.
 
-## Try it locally
+## Install in your agent
 
-Requires Python 3.11 or later on Linux or macOS.
+On macOS or Linux with Python 3.11 installed:
 
 ```sh
-python3.11 -m venv .venv
-. .venv/bin/activate
-pip install .
-agent-phone prepare 8a4d5626-cad4-498c-abe2-6e29331dd4a1 +12025550123 "Check whether this time works"
-agent-phone approve 8a4d5626-cad4-498c-abe2-6e29331dd4a1
-agent-phone status 8a4d5626-cad4-498c-abe2-6e29331dd4a1
+git clone https://github.com/lingyue328/agent-phone-bridge.git
+cd agent-phone-bridge
+./scripts/install.sh simulator
+openclaw plugins install ./plugin
 ```
 
-Type `CALL` at the terminal prompt. This example uses the simulator and finishes with `simulated`. Use a new UUID for each new request and reuse it when retrying the same submission.
+The installer prints the absolute CLI and MCP executable paths. OpenClaw versions with [Agent Plugins bundle support](https://docs.openclaw.ai/plugins/bundles) load the Skill and tools in a new session. OpenClaw's `plugins inspect agent-phone-bridge` shows the installed bundle. Other MCP hosts can use the printed MCP executable directly:
 
-## Connect an agent
+```sh
+codex mcp add phone -- /absolute/path/bin/agent-phone-mcp
+claude mcp add --transport stdio phone -- /absolute/path/bin/agent-phone-mcp
+```
 
-Add a stdio MCP server in your client using the absolute path to the installed executable. For example:
+For clients using a `mcpServers` config:
 
 ```json
 {
   "mcpServers": {
     "phone": {
-      "command": "/path/to/agent-phone-bridge/.venv/bin/agent-phone-mcp"
+      "command": "/absolute/path/bin/agent-phone-mcp"
     }
   }
 }
 ```
 
-Ask the agent to prepare a call with the destination and purpose. It should report the request ID and `pending` state. The operator reviews and approves the request in a terminal. The agent can check the receipt or cancel a pending request.
+Custom agents can connect any MCP SDK over stdio and discover the tools via `tools/list`. See the [optional phone Skill](plugin/skills/agent-phone-bridge/SKILL.md) and [integration examples in Chinese](docs/AGENT_INTEGRATION.md).
 
 | Tool | Action |
 | --- | --- |
-| `phone_prepare` | Stage one call with an E.164 destination, a specific purpose and a stable request UUID |
-| `phone_status` | Inspect the state and timing without returning the destination or purpose |
-| `phone_cancel` | Clear a pending request before it is approved |
+| `phone_prepare` | Stage one call with an E.164 number, purpose and stable request UUID |
+| `phone_status` | Read the request's state, outcome and available timing |
+| `phone_cancel` | Withdraw a pending request before approval |
 
-Run the terminal and the MCP server against the same state directory. Set `PHONE_BRIDGE_STATE` if you need a different directory from the default `~/.local/state/agent-phone-bridge`. If your agent can run arbitrary shell commands as the operator, isolate the MCP process and its state from that shell before enabling live calls. The terminal prompt assumes the operator controls that terminal.
+## Verify with a dry run
+
+Ask your agent to prepare a call to `+12025550123` to ask whether now is a good time to talk. It should return the request ID and state `pending`. With the default installation path, run:
+
+```sh
+"$HOME/.local/share/agent-phone-bridge/venv/bin/agent-phone" approve '<request-id>' --backend simulator
+```
+
+Type `CALL`, then ask your agent to read the receipt for the same ID. It should show `finished` and `simulated`. The simulator does not use a phone or cloud model. The receipt describes the outcome of the call attempt and omits audio and transcripts.
+
+Run the operator CLI and the MCP server on the same machine as the same account. Both use `~/.local/state/agent-phone-bridge` by default, or the same `PHONE_BRIDGE_STATE` if configured explicitly. On a remote host or container, use an existing trusted connection to launch the MCP executable on the operator's machine. Give only trusted agent sessions access to your call queue. If the agent can run arbitrary shell commands as the operator, isolate its shell before enabling live calls.
 
 ## Place a live call with an Android SIM and Mac
 
@@ -49,7 +60,7 @@ Choose the `mac-bluetooth` backend. It dials through the paired Android's SIM an
 
 ## LiveKit SIP backend
 
-1. Install the SIP extra with `pip install '.[sip]'`.
+1. Run `./scripts/install.sh sip` and activate the printed installation environment. If you already have a separate virtual environment, install with `pip install '.[sip]'` there.
 2. Set up an [outbound LiveKit SIP trunk](https://docs.livekit.io/telephony/making-calls/outbound-calls/) with a provider that serves your destination. You also need a [LiveKit Cloud project with Inference](https://docs.livekit.io/agents/models/inference/#authentication).
 3. Set the four environment variables below in the operator terminal. Use [.env.example](.env.example) as a template for a private `.env`. The CLI reads its process environment, so load that file before running the command.
 

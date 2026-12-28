@@ -1,18 +1,19 @@
 # Agent Phone Bridge
 
-一个给 AI 管家用的外呼 MCP 模块。管家准备目的和号码，由操作者在本机终端审核并拨出。支持查询回执、撤销待拨请求和处理回执中断。
+这是一个能安装到自己 Agent 上的电话模块，提供 **标准 MCP 工具和电话 Skill**。Agent 准备电话、查询回执或撤销，操作者审核后由所选后端拨号。
 
-## 先用模拟模式试一下
+## 接到你的 Agent
 
 ```sh
-python3.11 -m venv .venv
-. .venv/bin/activate
-pip install .
-agent-phone prepare 8a4d5626-cad4-498c-abe2-6e29331dd4a1 +12025550123 "试一下通话流程"
-agent-phone approve 8a4d5626-cad4-498c-abe2-6e29331dd4a1
+git clone https://github.com/lingyue328/agent-phone-bridge.git
+cd agent-phone-bridge
+./scripts/install.sh simulator
+openclaw plugins install ./plugin
 ```
 
-在终端输入 `CALL` 后，结果为 `simulated`。模拟模式不接触手机、不请求云模型。把 `agent-phone-mcp` 的绝对路径加入管家的 stdio MCP 配置，即可调用 `phone_prepare`、`phone_status` 和 `phone_cancel`。完整配置示例见 [README](README.md)。
+OpenClaw 安装后，在新会话里说「帮我准备一次模拟电话，号码 +12025550123，问问现在方便通话吗」。先用模拟测试，确认 Agent 能提交请求并读到回执，再接真实电话。
+
+[Codex、Claude Code、自研 Agent 和完整模拟验收](docs/AGENT_INTEGRATION.md)
 
 ## 实际拨电话
 

@@ -1,0 +1,4 @@
+include README.zh-CN.md .env.example scripts/install.sh
+include plugin/plugin.json plugin/mcp.json plugin/scripts/start-mcp.sh
+include plugin/skills/agent-phone-bridge/SKILL.md
+recursive-include docs *.md

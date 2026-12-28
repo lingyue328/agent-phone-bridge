@@ -13,10 +13,8 @@ xcode-select --install
 brew install python@3.11 blueutil
 git clone https://github.com/lingyue328/agent-phone-bridge.git
 cd agent-phone-bridge
-"$(brew --prefix python@3.11)/bin/python3.11" -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip setuptools
-python -m pip install '.[mac]'
+PHONE_BRIDGE_PYTHON="$(brew --prefix python@3.11)/bin/python3.11" ./scripts/install.sh mac
+. "${XDG_DATA_HOME:-$HOME/.local/share}/agent-phone-bridge/venv/bin/activate"
 agent-phone setup-mac
 ```
 

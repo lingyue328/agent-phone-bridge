@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agent-phone-bridge",
+  "version": "0.3.0",
+  "description": "Prepare an outbound phone call, hand it to a local operator, and read its receipt.",
+  "repository": "https://github.com/lingyue328/agent-phone-bridge",
+  "license": "MIT"
+}
