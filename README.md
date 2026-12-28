@@ -46,8 +46,34 @@ Run the terminal and the MCP server against the same state directory. Set `PHONE
 ## Place a live call
 
 1. Install the SIP extra with `pip install '.[sip]'`.
-2. Set up an [outbound LiveKit SIP trunk](https://docs.livekit.io/telephony/making-calls/outbound-calls/) with a provider that serves your destination. Configure the operator environment with a [LiveKit Cloud project with Inference](https://docs.livekit.io/agents/models/inference/) and the trunk ID. See [.env.example](.env.example) for names.
-3. Approve a new request using `agent-phone approve <request-id> --backend livekit`. Review the displayed destination and purpose before typing `CALL`.
+2. Set up an [outbound LiveKit SIP trunk](https://docs.livekit.io/telephony/making-calls/outbound-calls/) with a provider that serves your destination. You also need a [LiveKit Cloud project with Inference](https://docs.livekit.io/agents/models/inference/#authentication).
+3. Set the four environment variables below in the operator terminal. Use [.env.example](.env.example) as a template for a private `.env`. The CLI reads its process environment, so load that file before running the command.
+
+| Required variable | Where to get it |
+| --- | --- |
+| `LIVEKIT_URL` | The project's `wss://` URL |
+| `LIVEKIT_API_KEY` | A LiveKit Cloud API key for that project |
+| `LIVEKIT_API_SECRET` | The API secret paired with the key |
+| `LIVEKIT_SIP_TRUNK_ID` | The configured outbound trunk's ID in LiveKit |
+
+The models share the LiveKit Cloud credentials through LiveKit Inference.
+
+| Stage | Model | Configurable options |
+| --- | --- | --- |
+| Speech recognition | `deepgram/nova-3` | `PHONE_BRIDGE_LANGUAGE=zh` or `en` |
+| Dialogue | `openai/gpt-4.1-mini` | Selected in code |
+| Speech synthesis | `cartesia/sonic-3` | Set `PHONE_BRIDGE_VOICE` to a Cartesia voice ID or use the built-in voice |
+
+The included backend uses Cartesia. Alibaba Cloud's `qwen3-tts-flash-realtime` model and `Momo` voice are available through a separate [DashScope API](https://help.aliyun.com/zh/model-studio/qwen-tts-realtime-client-events) and would require an additional TTS adapter. The simulator and MCP staging tools run without cloud credentials.
+
+```sh
+set -a
+. ./.env
+set +a
+agent-phone approve "<request-id>" --backend livekit
+```
+
+Review the displayed destination and purpose before typing `CALL`.
 
 The SIP backend waits for a confirmed answer, then opens a call-scoped voice session. It listens for the recipient and uses a slower tempo for the first utterance. It gives the recipient a chance to clarify their identity, get back on topic, or add useful details before a routine goodbye. It supports interruptions and ends on timeout, a disconnect, or a clear request to stop. The default limit is 60 seconds after answering, with a 10-second idle window. Configure Mandarin or English with `PHONE_BRIDGE_LANGUAGE`. SIP and model usage are billed by your providers.
 
