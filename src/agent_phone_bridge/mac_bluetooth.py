@@ -5,7 +5,6 @@ import audioop
 import re
 import sys
 import time
-from collections import deque
 from contextlib import aclosing, suppress
 
 from .bailian import Bailian, CloudError
@@ -22,18 +21,15 @@ from .mac_sco import (
     supports_wideband,
 )
 from .queue import RequestError
-
-END_REQUESTS = {
-    "挂了吧",
-    "挂断",
-    "不用说了",
-    "请挂断",
-    "请不要再打",
-    "别打了",
-    "再见",
-    "hang up",
-    "goodbye",
-}
+from .voice_audio import pace_opening, telephone_filter
+from .voice_endpoint import (
+    INTRO_FRAMES,
+    MIN_VOICE_FRAMES,
+    PICKUP_SECONDS,
+    Endpoint,
+    is_stop,
+    parts,
+)
 
 
 class CallGone(RuntimeError):
@@ -141,70 +137,96 @@ class Audio:
             await asyncio.sleep(0.35)
 
     async def play(self, stream):
+        chunks = asyncio.Queue(maxsize=8)
         pcm = bytearray()
-        async with aclosing(stream):
-            async for chunk in stream:
+
+        async def fill():
+            try:
+                async with aclosing(stream):
+                    async for chunk in stream:
+                        await chunks.put(chunk)
+            except Exception as error:  # noqa: BLE001  Deliver provider errors to the calling task.
+                await chunks.put(error)
+            else:
+                await chunks.put(None)
+
+        producer = asyncio.create_task(fill())
+        try:
+            while (chunk := await chunks.get()) is not None:
+                if isinstance(chunk, Exception):
+                    raise chunk
                 pcm.extend(chunk)
                 while len(pcm) >= FRAME:
                     await self.route.write(bytes(pcm[:FRAME]))
                     del pcm[:FRAME]
-        if pcm:
-            if len(pcm) % 2:
-                raise CloudError("Speech synthesis returned invalid PCM.")
-            await self.route.write(bytes(pcm).ljust(FRAME, b"\x00"))
-        async with asyncio.timeout(1):
-            while self.route.output:
-                self.route.check()
-                await asyncio.sleep(0.015)
+            if pcm:
+                if len(pcm) % 2:
+                    raise CloudError("Speech synthesis returned invalid PCM.")
+                await self.route.write(bytes(pcm))
+            async with asyncio.timeout(1):
+                while self.route.output:
+                    self.route.check()
+                    await asyncio.sleep(0.012)
+        finally:
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+
+    async def greet(self, opening, answered):
+        listening_at = time.monotonic()
+        ready_at = max(listening_at + INTRO_FRAMES * 0.02, answered + PICKUP_SECONDS)
+        frames = 0
+        detection = Endpoint()
+        while True:
+            frame = await asyncio.wait_for(self.frames.get(), 0.8)
+            now = time.monotonic()
+            detection.feed(frame, False, now)
+            frames += 1
+            stable = now >= self.route.echo.settle_until or now >= ready_at + 0.20
+            onset_clear = not detection.hits or now >= ready_at + 0.28
+            if frames >= INTRO_FRAMES and now >= ready_at and stable and onset_clear and not detection.data:
+                break
+
+        if self.route.radio_rate == 8000:
+            opening = telephone_filter(8000)(opening)
+        lead = INTRO_FRAMES * FRAME
+        if len(opening) > lead and not any(opening[:lead]):
+            opening = opening[lead:]
+        await self.play(one_chunk(opening))
 
     async def listen(self, cloud, idle_seconds):
-        # Ignore the short acoustic tail of our own turn, then retain speech onset.
-        await asyncio.sleep(0.12)
-        while not self.frames.empty():
-            self.frames.get_nowait()
-        lead = deque(maxlen=14)
-        noise = 50.0
-        voiced = 0
-        try:
-            async with asyncio.timeout(idle_seconds):
-                while voiced < 3:
-                    frame = await self.frames.get()
-                    lead.append(frame)
-                    rms = audioop.rms(frame, 2)
-                    if rms > max(145, noise * 3.2):
-                        voiced += 1
-                    else:
-                        voiced = 0
-                        noise = noise * 0.9 + min(rms, 180) * 0.1
-        except TimeoutError:
-            return None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + idle_seconds
+        while loop.time() < deadline:
+            detection = Endpoint()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    while not detection.data or detection.hits < MIN_VOICE_FRAMES:
+                        detection.feed(await self.frames.get(), False, loop.time())
+            except TimeoutError:
+                return None
 
-        async def utterance():
-            state = None
-            rate = self.route.capture_rate
-            silence = 0
-            frames = list(lead)
-            for _ in range(600):  # Up to 12 seconds of speech per conversational turn.
-                if len(frames) >= 5:
-                    pcm = b"".join(frames)
-                    frames.clear()
-                    if rate != WIDEBAND_RATE:
+            async def utterance(detection):
+                state = None
+                rate = self.route.capture_rate
+                frames = list(detection.data)
+                while True:
+                    if len(frames) >= 5:
+                        pcm = b"".join(frames)
+                        frames.clear()
                         pcm, state = audioop.ratecv(pcm, 2, 1, rate, WIDEBAND_RATE, state)
-                    yield pcm
-                frame = await self.frames.get()
-                frames.append(frame)
-                silence = silence + 1 if audioop.rms(frame, 2) < max(110, noise * 2.4) else 0
-                if silence >= 30:
-                    break
-            if frames:
-                pcm = b"".join(frames)
-                yield (
-                    pcm
-                    if rate == WIDEBAND_RATE
-                    else audioop.ratecv(pcm, 2, 1, rate, WIDEBAND_RATE, state)[0]
-                )
+                        yield pcm
+                    frame = await asyncio.wait_for(self.frames.get(), 0.8)
+                    frames.append(frame)
+                    event, _ = detection.feed(frame, False, loop.time())
+                    if event in ("end", "segment"):
+                        break
+                if frames:
+                    yield audioop.ratecv(b"".join(frames), 2, 1, rate, WIDEBAND_RATE, state)[0]
 
-        return await cloud.transcribe(utterance())
+            transcript = await cloud.transcribe(utterance(detection))
+            if transcript:
+                return transcript
+        return None
 
 
 async def one_chunk(pcm):
@@ -213,9 +235,7 @@ async def one_chunk(pcm):
 
 async def dialogue(audio, cloud, purpose, first, opening, answered, idle_seconds):
     history = [{"role": "assistant", "content": first}]
-    await asyncio.sleep(max(0, answered + 1.0 - time.monotonic()))
-    # 120 ms of leading silence helps the handset present the first syllable cleanly.
-    await audio.play(one_chunk(bytes(6 * FRAME) + opening))
+    await audio.greet(opening, answered)
     heard = 0
     while True:
         transcript = await audio.listen(cloud, idle_seconds)
@@ -224,8 +244,7 @@ async def dialogue(audio, cloud, purpose, first, opening, answered, idle_seconds
         if not transcript:
             continue
         heard += 1
-        if transcript.casefold().strip("。！!?.， ") in END_REQUESTS:
-            await audio.play(cloud.speech("好的，再见。"))
+        if is_stop(transcript) or transcript.casefold().strip("。！!?.， ") in {"hang up", "goodbye"}:
             return "recipient_ended"
         history.append({"role": "user", "content": transcript})
         answer, done = await cloud.turn(purpose, history)
@@ -236,7 +255,8 @@ async def dialogue(audio, cloud, purpose, first, opening, answered, idle_seconds
                 history,
             )
             done = False
-        await audio.play(cloud.speech(answer))
+        for phrase in parts(answer):
+            await audio.play(cloud.speech(phrase, radio_rate=audio.route.radio_rate))
         if done:
             return "conversation_ended"
         history.append({"role": "assistant", "content": answer})
@@ -417,6 +437,7 @@ class MacBluetoothDialer:
                     opening.extend(chunk)
             if not opening or len(opening) % 2 or len(opening) > 480_000:
                 return CallOutcome("opening_audio_invalid")
+            opening = pace_opening(bytes(opening), first, delegated=True)
         except Exception:  # noqa: BLE001  Keep SDK errors and private parameters out of receipts.
             return CallOutcome("cloud_unavailable_before_dial")
 

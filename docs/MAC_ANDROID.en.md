@@ -69,3 +69,9 @@ agent-phone status "$request_id"
 You can also approve a request prepared by the MCP server, using its existing ID. Read back the number and purpose before typing `CALL`. Set a default voice SIM on a dual-SIM device so Android can dial without prompting. Test the first sentence, two-way audio, and hangup. The default limit is 60 seconds after answer with a 10-second idle window. Set `PHONE_BRIDGE_MAX_SECONDS` and `PHONE_BRIDGE_IDLE_SECONDS` in your private environment to change them. Bluetooth prefers mSBC wideband at 16 kHz and falls back to CVSD at 8 kHz with legacy phones. The terminal shows the codec and rate selected for each call. The synthesizer generates 24 kHz speech. The carrier also affects what the recipient hears.
 
 Call audio, task context, and conversation text are processed by Model Studio. Obtain any required consent before use. No audio or transcript is retained by the module. SIM calls and model inference can be billed separately. A receipt describes how a call ended. When it stays `running`, confirm on the Android that the call ended and run `agent-phone resolve <request-id>`. There is no automatic redial.
+
+## Call defaults
+
+The Mac backend uses the tuned Mandarin audio pipeline. Synthesis produces 24 kHz audio. The greeting normally starts after about 620 ms from confirmed answer and at least 220 ms of Bluetooth audio. Opening phrases are lengthened only where needed, retaining pitch and natural pauses. The pipeline uses the tuned telephone filtering, volume leveling, hiss reduction and echo cancellation. Normal end-of-speech detection uses about 380 ms of quiet. The defaults are a 10-second idle window and a 60-second limit after answer.
+
+The standalone installation uses Model Studio for recognition and dialogue. Cloud models and network conditions can change answers and response times. Before changing defaults, compare the same audio for greeting, normal conversation, quiet speech, background noise and hangup.

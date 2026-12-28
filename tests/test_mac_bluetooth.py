@@ -1,3 +1,4 @@
+import base64
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -43,18 +44,23 @@ class SpeechSocket:
 
 
 class AudioBoundaryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_provider_event_sequences_and_slow_first_sentence(self):
+    async def test_provider_event_sequences_and_calibrated_speech(self):
         cloud = Bailian("test-key", "ws-example")
-        ready = [{"type": "session.created"}, {"type": "session.updated"}]
+        ready = [
+            {"type": "session.created"},
+            {"type": "session.updated", "session": {"voice": cloud.tts_session()["voice"]}},
+        ]
         tts = SpeechSocket(
             *ready,
-            {"type": "response.audio.delta", "delta": "AAE="},
+            {"type": "response.audio.delta", "delta": base64.b64encode(b"\x00\x10" * 1920).decode()},
+            {"type": "response.audio.done"},
             {"type": "response.done", "response": {"status": "completed"}},
         )
         with patch.object(cloud, "connect", return_value=tts):
             pcm = b"".join([chunk async for chunk in cloud.speech("你好。", first=True)])
-        self.assertEqual(pcm, b"\x00\x01")
-        self.assertLess(tts.sent[0]["session"]["speech_rate"], cloud.tts_session(False)["speech_rate"])
+        self.assertEqual(len(pcm), 3840)
+        self.assertEqual(tts.sent[0]["session"]["speech_rate"], 0.88)
+        self.assertEqual(tts.sent[0]["session"]["language_type"], "Chinese")
         self.assertEqual(tts.sent[0]["session"]["sample_rate"], 24000)
         self.assertEqual(
             [event["type"] for event in tts.sent],
@@ -76,7 +82,16 @@ class AudioBoundaryTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(cloud, "connect", return_value=asr):
             self.assertEqual(await cloud.transcribe(fixture()), "你好")
-        self.assertEqual(asr.sent[0]["payload"]["parameters"]["sample_rate"], 16000)
+        self.assertEqual(
+            asr.sent[0]["payload"]["parameters"],
+            {
+                "format": "pcm",
+                "sample_rate": 16000,
+                "vad_model": "near_meeting_16k",
+                "language_hints": ["zh"],
+                "max_sentence_silence": 650,
+            },
+        )
         self.assertEqual(asr.sent[0]["header"]["action"], "run-task")
         self.assertEqual(asr.sent[1], bytes(3200))
         self.assertEqual(asr.sent[2]["header"]["action"], "finish-task")
@@ -84,7 +99,7 @@ class AudioBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_auth_check_does_not_submit_an_inference(self):
         cloud = Bailian("test-key", "ws-example")
         hello = {"type": "session.created"}
-        update = {"type": "session.updated"}
+        update = {"type": "session.updated", "session": {"voice": cloud.tts_session()["voice"]}}
         tts, asr = SpeechSocket(hello, update), SpeechSocket()
         with patch.object(cloud, "connect", side_effect=[tts, asr]):
             await cloud.check()
@@ -99,9 +114,9 @@ class AudioBoundaryTests(unittest.IsolatedAsyncioTestCase):
             yield b"\x01" * (FRAME + 15)
 
         await audio.play(fixture())
-        self.assertEqual([len(args.args[0]) for args in track.write.await_args_list], [FRAME, FRAME])
+        self.assertEqual([len(args.args[0]) for args in track.write.await_args_list], [FRAME, 32])
         self.assertEqual(track.write.await_args_list[0].args[0][:17], b"\xff" * 17)
-        self.assertEqual(track.write.await_args_list[-1].args[0][-10:], b"\x00" * 10)
+        self.assertEqual(track.write.await_args_list[-1].args[0][-10:], b"\x01" * 10)
 
 
 class CallBoundaryTests(unittest.IsolatedAsyncioTestCase):
@@ -148,13 +163,21 @@ class CallBoundaryTests(unittest.IsolatedAsyncioTestCase):
         choices = [("再见。", True), ("那我核对一下，你是本人吗？", True), ("好的，再见。", True)]
         played = []
 
-        async def voice(sentence):
+        async def voice(sentence, **_):
             yield sentence.encode()
 
         async def play(stream):
             played.append(b"".join([data async for data in stream]))
 
-        audio = SimpleNamespace(play=play, listen=AsyncMock(side_effect=["不是", "我确认了"]))
+        async def greet(opening, _):
+            played.append(opening)
+
+        audio = SimpleNamespace(
+            play=play,
+            greet=greet,
+            route=SimpleNamespace(radio_rate=16000),
+            listen=AsyncMock(side_effect=["不是", "我确认了"]),
+        )
         provider = SimpleNamespace(turn=AsyncMock(side_effect=choices), speech=voice)
         result = await dialogue(audio, provider, "核对身份再问事情", "你好", b"first", -100, 10)
         self.assertEqual(result, "conversation_ended")
@@ -166,12 +189,15 @@ class CallBoundaryTests(unittest.IsolatedAsyncioTestCase):
         async def voice(_):
             yield b"bye"
 
-        audio = SimpleNamespace(play=AsyncMock(), listen=AsyncMock(return_value="挂断。"))
+        audio = SimpleNamespace(
+            play=AsyncMock(), greet=AsyncMock(), listen=AsyncMock(return_value="请挂断吧。")
+        )
         provider = SimpleNamespace(turn=AsyncMock(), speech=voice)
         self.assertEqual(
             await dialogue(audio, provider, "check", "hello", b"first", -100, 10), "recipient_ended"
         )
         provider.turn.assert_not_awaited()
+        audio.play.assert_not_awaited()
 
     def test_blank_workspace_stops_before_network(self):
         placeholder = "sk-" + "x" * 20

@@ -26,15 +26,10 @@ class BaseAudio:
         self.down_state = None
         self.closed = False
         self.failure = None
-        self.legacy_receives = 0
 
     def check(self):
         if self.failure:
             raise self.failure
-
-    def receive(self, data):
-        self.legacy_receives += 1
-        return bytes(len(data))
 
 
 def tone(rate, hz, samples):
@@ -81,11 +76,14 @@ class WidebandTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(3):
                 await route.write(tone(24000, 5500, 480))
             self.assertEqual(route.radio_rate, 16000)
-            self.assertEqual(route.capture_rate, 16000)
+            self.assertEqual(route.capture_rate, 24000)
             self.assertEqual(len(route.output), 1920)
             incoming = tone(16000, 500, 960)
             outgoing = b"".join(route.receive(incoming[i : i + 240]) for i in range(0, len(incoming), 240))
-            self.assertEqual(b"".join(route.capture.get_nowait() for _ in range(3)), incoming)
+            self.assertEqual(route.capture.qsize(), 3)
+            captured = b"".join([await route.read() for _ in range(3)])
+            self.assertAlmostEqual(len(captured), 2880, delta=4)
+            self.assertAlmostEqual(audioop.cross(captured, 2) / 0.12, 500, delta=20)
             self.assertEqual(len(outgoing), len(incoming))
             self.assertGreater(audioop.rms(outgoing, 2), 3500)
             self.assertAlmostEqual(audioop.cross(outgoing, 2) / 0.12, 5500, delta=25)
@@ -97,8 +95,10 @@ class WidebandTests(unittest.IsolatedAsyncioTestCase):
             route = self.route()
             self.assertEqual(route.codec, Codec.CVSD)
             self.assertEqual(route.radio_rate, 8000)
-            route.receive(bytes(320))
-            self.assertEqual(route.legacy_receives, 1)
+            await route.write(bytes(960))
+            self.assertEqual(len(route.output), 320)
+            self.assertEqual(route.receive(bytes(320)), bytes(320))
+            self.assertAlmostEqual(len(await route.read()), 960, delta=4)
 
     async def test_codec_change_or_new_link_silences_queued_speech(self):
         with patch.dict(sys.modules, self.modules):

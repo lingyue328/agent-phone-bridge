@@ -1,9 +1,12 @@
 """Bluetooth HFP codec negotiation and bounded, call-scoped PCM routing."""
 
 import asyncio
+import audioop
 import math
 from array import array
 from contextlib import contextmanager
+
+from .voice_echo import EchoReference
 
 SYNTHESIS_RATE = 24000
 WIDEBAND_RATE = 16000
@@ -187,7 +190,8 @@ def bound_route(adapter, indicators):
             ):
                 raise RouteChanged
             self.radio_rate = WIDEBAND_RATE if self.wideband else NARROWBAND_RATE
-            self.capture_rate = WIDEBAND_RATE if self.wideband else SYNTHESIS_RATE
+            self.capture_rate = SYNTHESIS_RATE
+            self.echo = EchoReference(self.radio_rate)
             self.MAX_PLAYBACK_BYTES = self.radio_rate * 2 // 5
 
         def matches(self):
@@ -207,41 +211,56 @@ def bound_route(adapter, indicators):
             if not self.matches():
                 raise RouteChanged
 
+        def flush(self):
+            self.output.clear()
+            self.down_state = None
+            self.drained.set()
+
         def receive(self, pcm):
             if not self.matches():
                 self.failure = self.failure or RouteChanged()
             if self.closed or self.failure:
-                self.output.clear()
-                self.input.clear()
-                self.drained.set()
+                self.flush()
+                self.echo.clear()
                 return bytes(len(pcm))
-            if not self.wideband:
-                return super().receive(pcm)
-            # The Bluetooth controller already converts the mSBC radio stream
-            # to linear 16 kHz PCM. Keep 640 bytes per 20 ms on the capture path.
-            self.input.extend(pcm)
+
+            # The controller supplies linear PCM at the negotiated rate.
             frame_bytes = self.radio_rate // 25
-            while len(self.input) >= frame_bytes:
-                if self.capture.full():
-                    self.failure = GatewayError("audio_backpressure", 409)
-                    self.output.clear()
-                    self.drained.set()
-                    return bytes(len(pcm))
-                self.capture.put_nowait(bytes(self.input[:frame_bytes]))
-                del self.input[:frame_bytes]
+            complete = ((len(self.echo.raw) % frame_bytes) + len(pcm)) // frame_bytes
+            if complete > self.capture.maxsize - self.capture.qsize():
+                self.failure = GatewayError("audio_backpressure", 409)
+                self.flush()
+                self.echo.clear()
+                return bytes(len(pcm))
             outgoing = bytes(self.output[: len(pcm)]).ljust(len(pcm), b"\x00")
             del self.output[: len(pcm)]
+            self.echo.packet(pcm, outgoing)
+            for _ in range(complete):
+                self.capture.put_nowait(None)
             self.drained.set()
             return outgoing
 
+        async def read(self):
+            # Monitor ownership even if a disconnected controller stops sending.
+            while True:
+                self.check()
+                try:
+                    await asyncio.wait_for(self.capture.get(), 0.1)
+                except TimeoutError:
+                    continue
+                self.check()
+                return self.echo.clean()
+
         async def write(self, pcm):
-            if not self.wideband:
-                await super().write(pcm)
-                return
             self.check()
             if not pcm or len(pcm) % 2 or len(pcm) > FRAME_BYTES:
                 raise GatewayError("invalid_pcm_frame", 400)
-            converted, state = wideband_pcm(pcm, self.down_state)
+            if self.wideband:
+                converted, state = wideband_pcm(pcm, self.down_state)
+            else:
+                converted, state = audioop.ratecv(
+                    pcm, 2, 1, SYNTHESIS_RATE, self.radio_rate, self.down_state
+                )
             while len(self.output) + len(converted) > self.MAX_PLAYBACK_BYTES:
                 self.drained.clear()
                 self.check()
@@ -252,5 +271,9 @@ def bound_route(adapter, indicators):
             self.check()
             self.down_state = state
             self.output.extend(converted)
+
+        async def close(self):
+            self.echo.clear()
+            await super().close()
 
     return BoundSCO()

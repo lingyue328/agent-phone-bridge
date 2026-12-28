@@ -9,7 +9,10 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 
+import numpy as np
+
 from .queue import RequestError
+from .voice_audio import level_voice, pace_opening, soften_hiss, telephone_filter, trim_reply
 
 ASR = "qwen-audio-3.1-asr-flash-streaming"
 TTS = "qwen3-tts-flash-realtime"
@@ -56,9 +59,9 @@ class Bailian:
         return SameEndpoint(
             f"wss://{self.host}{path}",
             additional_headers=self.headers,
-            open_timeout=5,
-            close_timeout=1,
-            max_size=1 << 20,
+            open_timeout=2 if model == ASR else 4,
+            close_timeout=0.15 if model == ASR else 0.5,
+            max_size=262144 if model == ASR else 1048576,
         )
 
     @staticmethod
@@ -77,18 +80,22 @@ class Bailian:
         if (await self.event(ws))["type"] != "session.created":
             raise CloudError("Model Studio did not create the speech session.")
         await self.send(ws, "session.update", session=session)
-        if (await self.event(ws))["type"] != "session.updated":
+        updated = await self.event(ws)
+        if (
+            updated["type"] != "session.updated"
+            or updated.get("session", {}).get("voice") != session["voice"]
+        ):
             raise CloudError("Model Studio did not accept the speech configuration.")
 
     @staticmethod
-    def tts_session(first):
+    def tts_session():
         return {
             "voice": "Momo",
             "mode": "commit",
-            "language_type": "Auto",
+            "language_type": "Chinese",
             "response_format": "pcm",
             "sample_rate": 24000,
-            "speech_rate": 0.84 if first else 0.94,
+            "speech_rate": 0.88,
         }
 
     @staticmethod
@@ -104,6 +111,7 @@ class Bailian:
                     "format": "pcm",
                     "sample_rate": 16000,
                     "vad_model": "near_meeting_16k",
+                    "language_hints": ["zh"],
                     "max_sentence_silence": 650,
                 },
             )
@@ -128,29 +136,83 @@ class Bailian:
         """Open both speech sockets without starting a recognition task or submitting text."""
         async with asyncio.timeout(12):
             async with self.connect(TTS) as ws:
-                await self.ready(ws, self.tts_session(True))
+                await self.ready(ws, self.tts_session())
             async with self.connect(ASR):
                 pass
 
-    async def speech(self, content: str, *, first=False) -> AsyncIterator[bytes]:
-        async with asyncio.timeout(12), self.connect(TTS) as ws:
-            await self.ready(ws, self.tts_session(first))
+    async def speech(self, content: str, *, first=False, radio_rate=16000) -> AsyncIterator[bytes]:
+        async with asyncio.timeout(30), self.connect(TTS) as ws:
+            await self.ready(ws, self.tts_session())
             await self.send(ws, "input_text_buffer.append", text=content)
             await self.send(ws, "input_text_buffer.commit")
-            received = False
-            while True:
-                event = await self.event(ws)
-                if event["type"] == "response.audio.delta":
-                    chunk = base64.b64decode(event["delta"], validate=True)
-                    received = received or bool(chunk)
+            data = soften_hiss(level_voice(self.generated(ws, radio_rate, "" if first else content)))
+            if not first:
+                data = trim_reply(data)
+            async with aclosing(data) as chunks:
+                async for chunk in chunks:
                     yield chunk
-                elif event["type"] == "response.done":
-                    if not received or event.get("response", {}).get("status") in {"failed", "cancelled"}:
-                        raise CloudError("Speech synthesis returned no usable audio.")
-                    return
+
+    async def generated(self, ws, radio_rate, brief):
+        filter_pcm = telephone_filter(radio_rate)
+        buffer = bytearray()
+        size = 0
+        audible = audio_done = False
+        count = len(re.findall(r"[\u3400-\u9fff]", brief))
+        if not 3 <= count <= 7 or re.search(r"[0-9A-Za-z]", brief):
+            brief = ""
+        release = None
+        loop = asyncio.get_running_loop()
+        while True:
+            deadline = loop.time() + 4
+            if release is not None:
+                deadline = min(deadline, release)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    event = await self.event(ws)
+            except TimeoutError:
+                if release is None:
+                    raise
+                brief, release = "", None
+                yield bytes(buffer)
+                buffer.clear()
+                continue
+
+            kind = event["type"]
+            if kind == "response.audio.delta":
+                raw = base64.b64decode(event["delta"], validate=True)
+                size += len(raw)
+                if audio_done or size > 48000 * 25 or len(raw) % 2:
+                    raise CloudError("Speech synthesis returned invalid PCM.")
+                if not raw:
+                    continue
+                chunk = filter_pcm(raw)
+                buffer.extend(chunk)
+                audible |= bool(np.max(np.abs(np.frombuffer(chunk, dtype="<i2"))) > 375)
+                if audible and len(buffer) >= 3840:
+                    if brief and len(buffer) < (0.22 * count + 0.20) * 48000:
+                        if release is None:
+                            release = loop.time() + 0.14
+                        if loop.time() < release:
+                            continue
+                    brief, release = "", None
+                    yield bytes(buffer)
+                    buffer.clear()
+            elif kind == "response.audio.done":
+                audio_done = True
+            elif kind == "response.done":
+                if (
+                    not audio_done
+                    or not audible
+                    or size < 3840
+                    or event["response"]["status"] != "completed"
+                ):
+                    raise CloudError("Speech synthesis returned incomplete audio.")
+                if buffer:
+                    yield pace_opening(bytes(buffer), brief, greeting=False) if brief else bytes(buffer)
+                return
 
     async def transcribe(self, frames: AsyncIterator[bytes]) -> str:
-        async with asyncio.timeout(22), self.connect(ASR) as ws:
+        async with self.connect(ASR) as ws, asyncio.timeout(18):
             task_id = uuid.uuid4().hex
             await self.asr_command(ws, task_id, "run-task")
             if (await self.asr_event(ws, task_id))[0] != "task-started":

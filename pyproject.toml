@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-phone-bridge"
-version = "0.2.1"
+version = "0.2.2"
 description = "A local MCP tool for reviewed outbound voice calls"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 dependencies = ["mcp==1.30.0"]
 
 [project.optional-dependencies]
-mac = ["websockets>=15,<17", "httpx>=0.28,<1"]
+mac = ["websockets>=15,<17", "httpx>=0.28,<1", "numpy==2.3.5"]
 sip = ["livekit-agents[silero]==1.9.7"]
 
 [project.scripts]
