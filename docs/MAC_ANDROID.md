@@ -47,7 +47,7 @@ agent-phone pair-mac
 agent-phone check-mac
 ```
 
-结果 `android_hfp: authenticated_idle` 表示已建立加密免提控制连接，并查到手机当前没有通话。这一步不会拨号。失败时先确认手机在附近、已配对且没有通话，Mac 系统蓝牙已开启。若中断后系统蓝牙没自动恢复，可以在系统设置重新打开。
+结果 `android_hfp: authenticated_idle` 表示已建立加密免提控制连接，并查到手机当前没有通话。同一回执里的 `wideband_negotiation: true` 表示双方支持宽带协商，实际音频编码会在通话接通后确定。这一步不会拨号。失败时先确认手机在附近、已配对且没有通话，Mac 系统蓝牙已开启。若中断后系统蓝牙没自动恢复，可以在系统设置重新打开。
 
 ## 3. 填百炼 API Key
 
@@ -75,6 +75,6 @@ agent-phone approve "$request_id" --backend mac-bluetooth
 agent-phone status "$request_id"
 ```
 
-也可以让管家通过现有 MCP 的 `phone_prepare` 准备任务，再在终端用同一个编号审批。审核显示的号码和目的后输入 `CALL`。默认接通后最长 60 秒，等待对方回答的静默窗口是 10 秒。在 `.env` 中可调整 `PHONE_BRIDGE_MAX_SECONDS`、`PHONE_BRIDGE_IDLE_SECONDS`。接通后留出拿起手机的时间，再按较慢的语速说首句。先验收首句、双向语音和挂断。当前蓝牙适配器的底层通话音频为 8 kHz 窄带，即使云端合成为 24 kHz，听感仍受蓝牙和运营商限制。
+也可以让管家通过现有 MCP 的 `phone_prepare` 准备任务，再在终端用同一个编号审批。审核显示的号码和目的后输入 `CALL`。默认接通后最长 60 秒，等待对方回答的静默窗口是 10 秒。在 `.env` 中可调整 `PHONE_BRIDGE_MAX_SECONDS`、`PHONE_BRIDGE_IDLE_SECONDS`。接通后留出拿起手机的时间，再按较慢的语速说首句。先验收首句、双向语音和挂断。蓝牙优先协商 mSBC 16 kHz 宽带，不支持宽带时使用 CVSD 8 kHz。终端会显示每通电话实际使用的编码和采样率。百炼输出 24 kHz，运营商线路也会影响最终听感。
 
 手机的默认语音 SIM 决定拨出线路，双卡手机建议先设定默认语音 SIM，避免拨号时要求手动选卡。来话音频、任务和对话文本会发送给百炼处理，使用前请取得必要同意。模块不保存录音或转录文本。实际拨号及云模型调用可能分别产生费用。回执解释的是通话结束状态。若回执停在 `running`，请在手机确认电话已结束后运行 `agent-phone resolve <请求编号>`，程序不会自动重拨。

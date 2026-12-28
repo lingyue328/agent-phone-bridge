@@ -3,6 +3,7 @@
 import asyncio
 import audioop
 import re
+import sys
 import time
 from collections import deque
 from contextlib import aclosing, suppress
@@ -10,9 +11,18 @@ from contextlib import aclosing, suppress
 from .bailian import Bailian, CloudError
 from .control import CallOutcome
 from .mac_runtime import configure, exclusive_controller, selected_address
+from .mac_sco import FRAME_BYTES as FRAME
+from .mac_sco import (
+    WIDEBAND_RATE,
+    RouteChanged,
+    acceptor_type,
+    bound_route,
+    negotiate,
+    request_audio,
+    supports_wideband,
+)
 from .queue import RequestError
 
-FRAME = 960  # 20 ms at 24 kHz, PCM16 mono.
 END_REQUESTS = {
     "挂了吧",
     "挂断",
@@ -31,6 +41,10 @@ class CallGone(RuntimeError):
 
 
 class UnsafeCall(RuntimeError):
+    pass
+
+
+class AudioUnavailable(RuntimeError):
     pass
 
 
@@ -167,20 +181,28 @@ class Audio:
 
         async def utterance():
             state = None
+            rate = self.route.capture_rate
             silence = 0
             frames = list(lead)
             for _ in range(600):  # Up to 12 seconds of speech per conversational turn.
                 if len(frames) >= 5:
-                    converted, state = audioop.ratecv(b"".join(frames), 2, 1, 24000, 16000, state)
+                    pcm = b"".join(frames)
                     frames.clear()
-                    yield converted
+                    if rate != WIDEBAND_RATE:
+                        pcm, state = audioop.ratecv(pcm, 2, 1, rate, WIDEBAND_RATE, state)
+                    yield pcm
                 frame = await self.frames.get()
                 frames.append(frame)
                 silence = silence + 1 if audioop.rms(frame, 2) < max(110, noise * 2.4) else 0
                 if silence >= 30:
                     break
             if frames:
-                yield audioop.ratecv(b"".join(frames), 2, 1, 24000, 16000, state)[0]
+                pcm = b"".join(frames)
+                yield (
+                    pcm
+                    if rate == WIDEBAND_RATE
+                    else audioop.ratecv(pcm, 2, 1, rate, WIDEBAND_RATE, state)[0]
+                )
 
         return await cloud.transcribe(utterance())
 
@@ -220,39 +242,54 @@ async def dialogue(audio, cloud, purpose, first, opening, answered, idle_seconds
         history.append({"role": "assistant", "content": answer})
 
 
-async def run_audio(adapter, destination, play):
-    from server.mac.adapter import MacSCOAudio
-
-    class BoundSCO(MacSCOAudio):
-        def check(self):
-            super().check()
-            if self.adapter.link is not link or self.adapter.audio_epoch != epoch:
-                raise UnsafeCall
-
-        def receive(self, pcm):
-            if (
-                self.adapter.link is not link
-                or self.adapter.audio_epoch != epoch
-                or not self.adapter.call_attempted
-                or self.adapter.owned_signature != signature
-            ):
-                self.output.clear()
-                return bytes(len(pcm))
-            return super().receive(pcm)
-
+async def wait_audio_link(adapter, destination):
+    started = asyncio.get_running_loop().time()
+    expected = adapter.owned_signature
+    requested = False
+    observed = None
     try:
-        await asyncio.wait_for(adapter.sco_ready.wait(), 1.5)
-    except TimeoutError:
-        pass
-    if not adapter.link:
+        async with asyncio.timeout(6):
+            while True:
+                if adapter.owned_signature != expected or not expected or adapter.acl_closed:
+                    raise RouteChanged
+                if adapter.link:
+                    if adapter.audio_failure:
+                        raise adapter.audio_failure
+                    identity = (adapter.link, adapter.audio_epoch)
+                    if observed is None:
+                        observed = identity
+                        incoming = adapter.rx_packets - adapter.bad_packets
+                    elif identity != observed:
+                        raise RouteChanged
+                    elif adapter.rx_packets - adapter.bad_packets - incoming >= 4:
+                        break
+                elif observed is not None:
+                    raise RouteChanged
+                elif (
+                    not requested
+                    and not adapter.accept_tasks
+                    and asyncio.get_running_loop().time() - started > 1.25
+                ):
+                    await exact_row(adapter, destination)
+                    if adapter.owned_signature != expected:
+                        raise RouteChanged
+                    if not adapter.accept_tasks and not adapter.link:
+                        requested = True
+                        adapter.audio_failure = None
+                        await request_audio(adapter)
+                await asyncio.sleep(0.025)
         await exact_row(adapter, destination)
-        adapter.sco_ready.clear()
-        adapter.audio_failure = None
-        await adapter.transport.guarded(adapter.protocol.setup_audio_connection(), 2)
-        await asyncio.wait_for(adapter.sco_ready.wait(), 3)
-    link, epoch, signature = adapter.link, adapter.audio_epoch, adapter.owned_signature
-    route = BoundSCO(adapter.address, adapter)
+        if (adapter.link, adapter.audio_epoch) != observed:
+            raise RouteChanged
+    except TimeoutError as exc:
+        raise AudioUnavailable from exc
+
+
+async def run_audio(adapter, destination, play):
+    await wait_audio_link(adapter, destination)
+    route = bound_route(adapter, indicators)
     await asyncio.wait_for(route.start(), 2)
+    print(f"Bluetooth audio: {route.codec.name}, {route.radio_rate // 1000} kHz", file=sys.stderr)
     audio = Audio(route)
     conversation = asyncio.create_task(play(audio))
     tasks = [
@@ -292,7 +329,6 @@ async def finish_owned(adapter, destination):
 
 
 async def phone_session(selected, operation, *, pair=False):
-    from server.mac.adapter import MacPhoneAdapter
     from server.mac.native import acipc_pair
 
     class ExistingPairOnly(acipc_pair.NumericDelegate):
@@ -300,16 +336,24 @@ async def phone_session(selected, operation, *, pair=False):
             return False
 
     result = None
+    phone_type = acceptor_type()
 
     async def connected(device, connection, protocol, transport):
         nonlocal result
         if not connection.is_encrypted:
             raise UnsafeCall
-        adapter = MacPhoneAdapter(selected, device, connection, protocol, transport)
+        adapter = phone_type(selected, device, connection, protocol, transport)
         try:
             if indicators(adapter) != (0, 0, 0) or await adapter.call_info() or adapter.link:
                 raise RequestError("The phone is busy, or the SIM call state could not be verified.")
-            result = await operation(adapter) if operation else {"android_hfp": "authenticated_idle"}
+            result = (
+                await operation(adapter)
+                if operation
+                else {
+                    "android_hfp": "authenticated_idle",
+                    "wideband_negotiation": supports_wideband(protocol),
+                }
+            )
         finally:
             # Do not let the generic adapter hang up any other call after an uncertain result.
             adapter.call_attempted = False
@@ -321,7 +365,10 @@ async def phone_session(selected, operation, *, pair=False):
         original_emit = acipc_pair.emit
         acipc_pair.emit = lambda *args, **kwargs: None
     try:
-        await acipc_pair.run(selected, on_ready=connected, delegate=None if pair else ExistingPairOnly())
+        with negotiate(acipc_pair):
+            await acipc_pair.run(
+                selected, on_ready=connected, delegate=None if pair else ExistingPairOnly()
+            )
     finally:
         if not pair:
             acipc_pair.emit = original_emit
@@ -391,9 +438,11 @@ class MacBluetoothDialer:
                     result = await run_audio(adapter, destination, play)
             except CallGone:
                 result = "remote_ended" if answered else "no_answer"
+            except AudioUnavailable:
+                result = "audio_not_ready"
             except TimeoutError:
                 result = "call_time_limit" if answered else "setup_timeout"
-            except UnsafeCall:
+            except (UnsafeCall, RouteChanged):
                 raise
             except Exception:  # noqa: BLE001  Keep SDK errors and private parameters out of receipts.
                 # A normal remote release can tear down SCO just before the next CLCC poll.
