@@ -22,3 +22,5 @@ build/
 *.p8
 *.key
 .DS_Store
+pair-keys.json
+*call-logs*/

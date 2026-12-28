@@ -17,12 +17,38 @@ def run():
     prepare.add_argument("request_id")
     prepare.add_argument("destination")
     prepare.add_argument("purpose")
+    mac_commands = {
+        "setup-mac": "install the pinned AI Caller Bluetooth runtime",
+        "pair-mac": "pair an Android through matching Bluetooth codes",
+        "check-mac": "check encrypted HFP and idle SIM state without dialing",
+        "check-bailian": "check model authentication without sending audio or text",
+    }
+    for command_name, help_text in mac_commands.items():
+        commands.add_parser(command_name, help=help_text)
     for name in ("status", "cancel", "resolve", "approve"):
         command = commands.add_parser(name)
         command.add_argument("request_id")
         if name == "approve":
-            command.add_argument("--backend", choices=("simulator", "livekit"), default="simulator")
+            command.add_argument(
+                "--backend", choices=("simulator", "livekit", "mac-bluetooth"), default="simulator"
+            )
     args = parser.parse_args()
+    if args.command == "setup-mac":
+        from .mac_runtime import install
+
+        return install()
+    if args.command in ("pair-mac", "check-mac"):
+        from .mac_bluetooth import check_hardware
+
+        if args.command == "pair-mac" and not sys.stdin.isatty():
+            raise RequestError("Use an interactive terminal to compare the Bluetooth pairing numbers.")
+        logging.disable(logging.CRITICAL)
+        return asyncio.run(check_hardware(pair=args.command == "pair-mac"))
+    if args.command == "check-bailian":
+        from .bailian import Bailian
+
+        asyncio.run(Bailian.from_environment().check())
+        return {"bailian": "speech_sockets_ready", "inference": "not_requested"}
     queue = local_queue()
     if args.command == "prepare":
         return queue.prepare(args.request_id, args.destination, args.purpose)
@@ -42,6 +68,10 @@ def run():
         from .livekit import LiveKitDialer
 
         backend = LiveKitDialer.from_environment()
+    elif args.backend == "mac-bluetooth":
+        from .mac_bluetooth import MacBluetoothDialer
+
+        backend = MacBluetoothDialer.from_environment()
     else:
         backend = Simulator()
     if input("Type CALL to proceed: ") != "CALL":
@@ -59,6 +89,15 @@ def main():
     except (KeyboardInterrupt, EOFError):
         return 130
     except Exception:  # noqa: BLE001  Provider errors can include private connection details.
-        print("Operation failed. Inspect the request state before retrying.", file=sys.stderr)
+        message = {
+            "check-bailian": "Model Studio check failed. Verify Beijing region, key and model access.",
+            "check-mac": "HFP check failed. Verify the phone is in range and previously paired.",
+            "pair-mac": "Pairing failed. Verify the Android Bluetooth screen and matching code.",
+            "setup-mac": "Setup failed. Check the preceding installation output and retry.",
+        }.get(
+            sys.argv[1] if len(sys.argv) > 1 else "",
+            "Operation failed. Inspect the request state before retrying.",
+        )
+        print(message, file=sys.stderr)
         return 1
     return 0

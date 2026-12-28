@@ -2,7 +2,7 @@
 
 [中文快速开始](README.zh-CN.md)
 
-Give an MCP agent a way to request an outbound phone call, with local review before dialing. Start with the offline simulator. For live calls, install the optional LiveKit SIP backend and use your own outbound trunk.
+Give an MCP agent a way to request an outbound phone call, with local review before dialing. Start with the offline simulator. For live calls, use an Android SIM over Mac Bluetooth, or use a LiveKit SIP trunk.
 
 ## Try it locally
 
@@ -43,7 +43,11 @@ Ask the agent to prepare a call with the destination and purpose. It should repo
 
 Run the terminal and the MCP server against the same state directory. Set `PHONE_BRIDGE_STATE` if you need a different directory from the default `~/.local/state/agent-phone-bridge`. If your agent can run arbitrary shell commands as the operator, isolate the MCP process and its state from that shell before enabling live calls. The terminal prompt assumes the operator controls that terminal.
 
-## Place a live call
+## Place a live call with an Android SIM and Mac
+
+Choose the `mac-bluetooth` backend. It dials through the paired Android's SIM and uses the Beijing Alibaba Cloud Model Studio APIs for recognition, dialogue, and synthesis. This backend does not require LiveKit. [Install, pair and set your API Key](docs/MAC_ANDROID.en.md)
+
+## LiveKit SIP backend
 
 1. Install the SIP extra with `pip install '.[sip]'`.
 2. Set up an [outbound LiveKit SIP trunk](https://docs.livekit.io/telephony/making-calls/outbound-calls/) with a provider that serves your destination. You also need a [LiveKit Cloud project with Inference](https://docs.livekit.io/agents/models/inference/#authentication).
@@ -62,9 +66,9 @@ The models share the LiveKit Cloud credentials through LiveKit Inference.
 | --- | --- | --- |
 | Speech recognition | `deepgram/nova-3` | `PHONE_BRIDGE_LANGUAGE=zh` or `en` |
 | Dialogue | `openai/gpt-4.1-mini` | Selected in code |
-| Speech synthesis | `cartesia/sonic-3` | Set `PHONE_BRIDGE_VOICE` to a Cartesia voice ID or use the built-in voice |
+| Speech synthesis | `cartesia/sonic-3` | Selected in code |
 
-The included backend uses Cartesia. Alibaba Cloud's `qwen3-tts-flash-realtime` model and `Momo` voice are available through a separate [DashScope API](https://help.aliyun.com/zh/model-studio/qwen-tts-realtime-client-events) and would require an additional TTS adapter. The simulator and MCP staging tools run without cloud credentials.
+The simulator and MCP staging tools run without cloud credentials.
 
 ```sh
 set -a
@@ -85,14 +89,14 @@ A receipt such as `agent_ended` or `callee_left` describes how a call ended. It 
 
 Implement the asynchronous `Dialer.call(destination, purpose)` protocol in [control.py](src/agent_phone_bridge/control.py). Return `CallOutcome` only after the attempt has stopped and release is confirmed. Leave an uncertain attempt for operator review. Keep credentials in the backend process and let the queue own authorization and deduplication.
 
-The first release includes the simulator and SIP adapter. A Bluetooth phone transport can be added behind the same interface. The SIP adapter has been exercised against an emulated provider with the installed SDK. Live SIP carrier audio still needs verification with the operator's trunk.
+The simulator, Mac Bluetooth and LiveKit SIP backends use the same operator review and receipt flow.
 
 The architecture uses the official [MCP Python SDK](https://py.sdk.modelcontextprotocol.io/) and [LiveKit Agents](https://github.com/livekit/agents). [Pipecat](https://github.com/pipecat-ai/pipecat) is useful background on separating transport, turn detection and model providers.
 
 ## Development
 
 ```sh
-pip install '.[sip]'
+pip install '.[sip,mac]'
 python -m unittest discover -s tests -v
 ```
 
