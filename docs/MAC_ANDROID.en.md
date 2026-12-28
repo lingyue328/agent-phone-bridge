@@ -13,6 +13,7 @@ git clone https://github.com/lingyue328/agent-phone-bridge.git
 cd agent-phone-bridge
 "$(brew --prefix python@3.11)/bin/python3.11" -m venv .venv
 . .venv/bin/activate
+python -m pip install --upgrade pip setuptools
 python -m pip install '.[mac]'
 agent-phone setup-mac
 ```
